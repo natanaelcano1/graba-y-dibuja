@@ -44,33 +44,75 @@ class DrawingView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
+    /** Posición de esta capa en la pantalla (para ubicar los trazos en el video). */
+    @Volatile var screenOffX = 0f
+        private set
+    @Volatile var screenOffY = 0f
+        private set
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        val loc = IntArray(2)
+        getLocationOnScreen(loc)
+        screenOffX = loc[0].toFloat()
+        screenOffY = loc[1].toFloat()
+    }
+
+    /** Dibuja los trazos. Devuelve true si hay trazos que se están desvaneciendo. */
+    private fun drawStrokes(canvas: Canvas, p: Paint, removeExpired: Boolean): Boolean {
         val now = SystemClock.uptimeMillis()
         var animating = false
-        val it = strokes.iterator()
-        while (it.hasNext()) {
-            val s = it.next()
-            var alpha = 1f
-            if (s.fades && s.endTime > 0) {
-                val age = now - s.endTime
-                if (age >= s.holdMs + fadeMs) { it.remove(); continue }
-                if (age > s.holdMs) alpha = 1f - (age - s.holdMs).toFloat() / fadeMs
-                animating = true
-            } else if (s.fades) {
-                animating = true
+        synchronized(strokes) {
+            val it = strokes.iterator()
+            while (it.hasNext()) {
+                val s = it.next()
+                var alpha = 1f
+                if (s.fades && s.endTime > 0) {
+                    val age = now - s.endTime
+                    if (age >= s.holdMs + fadeMs) {
+                        if (removeExpired) it.remove()
+                        continue
+                    }
+                    if (age > s.holdMs) alpha = 1f - (age - s.holdMs).toFloat() / fadeMs
+                    animating = true
+                } else if (s.fades) {
+                    animating = true
+                }
+                // Halo suave (efecto marcador/láser) + trazo principal
+                p.color = s.color
+                p.alpha = (70 * alpha).toInt()
+                p.strokeWidth = s.width * 2.6f
+                canvas.drawPath(s.path, p)
+                p.color = s.color
+                p.alpha = (255 * alpha).toInt()
+                p.strokeWidth = s.width
+                canvas.drawPath(s.path, p)
             }
-            // Halo suave (efecto marcador/láser) + trazo principal
-            paint.color = s.color
-            paint.alpha = (70 * alpha).toInt()
-            paint.strokeWidth = s.width * 2.6f
-            canvas.drawPath(s.path, paint)
-            paint.color = s.color
-            paint.alpha = (255 * alpha).toInt()
-            paint.strokeWidth = s.width
-            canvas.drawPath(s.path, paint)
         }
-        if (animating) postInvalidateOnAnimation()
+        return animating
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (drawStrokes(canvas, paint, true)) postInvalidateOnAnimation()
+    }
+
+    private val videoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    /**
+     * Pinta los trazos dentro de un cuadro del video (se llama desde el hilo de grabación).
+     * sx/sy convierten coordenadas de pantalla a coordenadas del video.
+     */
+    fun drawIntoVideo(canvas: Canvas, sx: Float, sy: Float) {
+        canvas.save()
+        canvas.scale(sx, sy)
+        canvas.translate(screenOffX, screenOffY)
+        drawStrokes(canvas, videoPaint, false)
+        canvas.restore()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -84,17 +126,21 @@ class DrawingView(context: Context) : View(context) {
                     holdSeconds > 0, holdSeconds * 1000L
                 )
                 current = s
-                strokes.add(s)
+                synchronized(strokes) { strokes.add(s) }
                 lastX = x; lastY = y
             }
             MotionEvent.ACTION_MOVE -> {
-                current?.path?.quadTo(lastX, lastY, (x + lastX) / 2, (y + lastY) / 2)
+                synchronized(strokes) {
+                    current?.path?.quadTo(lastX, lastY, (x + lastX) / 2, (y + lastY) / 2)
+                }
                 lastX = x; lastY = y
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                current?.let {
-                    it.path.lineTo(x, y)
-                    it.endTime = SystemClock.uptimeMillis()
+                synchronized(strokes) {
+                    current?.let {
+                        it.path.lineTo(x, y)
+                        it.endTime = SystemClock.uptimeMillis()
+                    }
                 }
                 current = null
             }
@@ -104,14 +150,14 @@ class DrawingView(context: Context) : View(context) {
     }
 
     fun undo() {
-        if (strokes.isNotEmpty()) {
-            strokes.removeAt(strokes.lastIndex)
-            invalidate()
+        synchronized(strokes) {
+            if (strokes.isNotEmpty()) strokes.removeAt(strokes.lastIndex)
         }
+        invalidate()
     }
 
     fun clear() {
-        strokes.clear()
+        synchronized(strokes) { strokes.clear() }
         invalidate()
     }
 }
