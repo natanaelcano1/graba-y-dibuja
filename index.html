@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graba y Dibuja · Versión de prueba</title>
+<style>
+  :root { --bg:#F5F7FA; --ink:#1E3A5F; --red:#E53935; --bar:rgba(20,20,30,.85); }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:#222; }
+  header { padding:14px 16px 6px; }
+  h1 { margin:0; font-size:20px; color:var(--ink); }
+  header p { margin:4px 0 0; font-size:13px; color:#555; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; padding:8px 16px; align-items:center; }
+  .controls button, .controls label.btn, .controls select {
+    font:inherit; font-size:14px; padding:8px 12px; border-radius:10px; border:1px solid #cfd6df; background:#fff; color:#222; cursor:pointer;
+  }
+  .controls label.btn input { display:none; }
+  #rec { background:var(--red); color:#fff; border-color:var(--red); font-weight:600; }
+  #rec.on { background:#222; border-color:#222; }
+  .stage-wrap { position:relative; margin:4px 16px 12px; display:flex; justify-content:center; }
+  canvas { background:#fff; border-radius:14px; box-shadow:0 2px 10px rgba(0,0,0,.12); touch-action:none; max-width:100%; max-height:70vh; }
+  canvas.pen { cursor:crosshair; }
+  .toolbar { position:absolute; top:12px; left:28px; display:flex; flex-direction:column; gap:4px; padding:6px; background:var(--bar); border-radius:18px; }
+  .toolbar button { width:42px; height:42px; border:none; border-radius:50%; background:transparent; color:#fff; font-size:20px; cursor:pointer; }
+  .toolbar button.active { background:var(--red); }
+  .toolbar .rec { color:#aaa; font-size:11px; font-weight:700; text-align:center; }
+  .toolbar .rec.on { color:#FF3B30; animation:blink 1s steps(2,start) infinite; }
+  .toolbar .rec.paused { color:#ccc; animation:none; }
+  @keyframes blink { to { visibility:hidden; } }
+  @media (prefers-reduced-motion:reduce) { .toolbar .rec.on { animation:none; } }
+  .toolbar .time { color:#fff; font-size:12px; text-align:center; font-variant-numeric:tabular-nums; }
+  #msg { margin:0 16px; font-size:14px; color:#B71C1C; min-height:18px; }
+  #result { margin:8px 16px 24px; display:none; }
+  #result video { width:100%; max-width:520px; border-radius:12px; display:block; margin-bottom:8px; background:#000; }
+  #result a { display:inline-block; padding:8px 14px; background:var(--ink); color:#fff; border-radius:10px; text-decoration:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Graba y Dibuja · versión de prueba</h1>
+  <p>Elige un fondo, activa el lápiz ✏️, toca <b>Grabar</b> y explica en voz alta. El botón <b>3s / 6s / ∞</b> define cuánto dura la tinta antes de borrarse sola.</p>
+</header>
+
+<div class="controls">
+  <select id="format" title="Formato">
+    <option value="v">Vertical (celular)</option>
+    <option value="h">Horizontal</option>
+  </select>
+  <button id="blank">Pizarra en blanco</button>
+  <label class="btn">Usar imagen<input type="file" id="img" accept="image/*"></label>
+  <button id="screen">Compartir pantalla (computador)</button>
+  <button id="rec">● Grabar</button>
+</div>
+<div id="msg"></div>
+
+<div class="stage-wrap">
+  <canvas id="c"></canvas>
+  <div class="toolbar">
+    <div class="rec" id="recdot">LISTO</div>
+    <div class="time" id="time">00:00</div>
+    <button id="pen" title="Lápiz">✏️</button>
+    <button id="color" title="Color">●</button>
+    <button id="width" title="Grosor">◍</button>
+    <button id="ink" title="Duración de la tinta" style="font-size:14px">3s</button>
+    <button id="undo" title="Deshacer">↩</button>
+    <button id="clear" title="Borrar todo">🗑</button>
+    <button id="pause" title="Pausar">⏸</button>
+  </div>
+</div>
+
+<div id="result">
+  <video id="preview" controls playsinline></video>
+  <a id="download" download="GrabaYDibuja.webm">Descargar video</a>
+  <p style="font-size:13px;color:#555">Dentro de Claude no se puede usar el micrófono ni descargar archivos. Para tener todas las funciones, abre el archivo <b>GrabaYDibuja-prueba.html</b> en Chrome o Edge.</p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const c = $('c'), ctx = c.getContext('2d');
+const msg = t => { $('msg').textContent = t || ''; };
+
+const COLORS = ['#E53935','#FDD835','#43A047','#1E88E5','#000000','#FFFFFF'];
+const WIDTHS = [4, 8, 14];
+let colorIdx = 0, widthIdx = 1, penOn = false;
+const HOLDS = [3, 6, 0];   // segundos; 0 = permanente
+let holdIdx = 0;
+const FADE = 800;
+let strokes = [], current = null;
+let bg = { type:'blank' };           // blank | image | video
+let recorder = null, chunks = [], micStream = null, paused = false;
+let elapsed = 0, lastTick = 0;
+
+function setFormat() {
+  if ($('format').value === 'v') { c.width = 720; c.height = 1280; }
+  else { c.width = 1280; c.height = 720; }
+}
+setFormat();
+$('format').onchange = () => { strokes = []; setFormat(); };
+
+// ---- Fondo ----
+$('blank').onclick = () => { stopBgVideo(); bg = { type:'blank' }; msg(''); };
+$('img').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  const im = new Image();
+  im.onload = () => { stopBgVideo(); bg = { type:'image', el:im }; msg(''); };
+  im.src = URL.createObjectURL(f);
+};
+$('screen').onclick = async () => {
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) throw new Error('no');
+    const s = await navigator.mediaDevices.getDisplayMedia({ video:true, audio:false });
+    const v = document.createElement('video');
+    v.srcObject = s; v.muted = true; v.playsInline = true; await v.play();
+    stopBgVideo();
+    bg = { type:'video', el:v, stream:s };
+    s.getVideoTracks()[0].onended = () => { if (bg.stream === s) bg = { type:'blank' }; };
+    msg('');
+  } catch (err) {
+    msg('Compartir pantalla solo funciona en el navegador de un computador y con permiso. Usa la pizarra o una imagen.');
+  }
+};
+function stopBgVideo() { if (bg.stream) bg.stream.getTracks().forEach(t => t.stop()); }
+
+function drawContain(el, w, h) {
+  const s = Math.min(c.width / w, c.height / h);
+  const dw = w * s, dh = h * s;
+  ctx.drawImage(el, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
+}
+
+// ---- Render continuo (lo que se ve es lo que se graba) ----
+function render() {
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+  if (bg.type === 'image') drawContain(bg.el, bg.el.naturalWidth, bg.el.naturalHeight);
+  if (bg.type === 'video' && bg.el.videoWidth) drawContain(bg.el, bg.el.videoWidth, bg.el.videoHeight);
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const t = performance.now();
+  strokes = strokes.filter(s => !(s.hold && s.end && t - s.end > s.hold + FADE));
+  for (const s of strokes) {
+    if (s.pts.length < 1) continue;
+    let a = 1;
+    if (s.hold && s.end && t - s.end > s.hold) a = 1 - (t - s.end - s.hold) / FADE;
+    ctx.beginPath(); ctx.moveTo(s.pts[0].x, s.pts[0].y);
+    if (s.pts.length === 1) ctx.lineTo(s.pts[0].x + .1, s.pts[0].y);
+    for (let i = 1; i < s.pts.length - 1; i++) {
+      const mx = (s.pts[i].x + s.pts[i+1].x) / 2, my = (s.pts[i].y + s.pts[i+1].y) / 2;
+      ctx.quadraticCurveTo(s.pts[i].x, s.pts[i].y, mx, my);
+    }
+    if (s.pts.length > 1) { const l = s.pts[s.pts.length-1]; ctx.lineTo(l.x, l.y); }
+    ctx.strokeStyle = s.color;
+    ctx.globalAlpha = 0.28 * a; ctx.lineWidth = s.width * 2.6; ctx.stroke();   // halo
+    ctx.globalAlpha = a; ctx.lineWidth = s.width; ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  // reloj
+  if (recorder && recorder.state !== 'inactive') {
+    const now = performance.now();
+    if (!paused) elapsed += now - lastTick;
+    lastTick = now;
+  }
+  const sec = Math.floor(elapsed / 1000);
+  $('time').textContent = String(Math.floor(sec/60)).padStart(2,'0') + ':' + String(sec%60).padStart(2,'0');
+  requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+
+// ---- Dibujo ----
+function pos(e) {
+  const r = c.getBoundingClientRect();
+  return { x:(e.clientX - r.left) * c.width / r.width, y:(e.clientY - r.top) * c.height / r.height };
+}
+c.addEventListener('pointerdown', e => {
+  if (!penOn) return;
+  c.setPointerCapture(e.pointerId);
+  current = { color:COLORS[colorIdx], width:WIDTHS[widthIdx] * c.width / 360, pts:[pos(e)], hold:HOLDS[holdIdx] * 1000, end:0 };
+  strokes.push(current);
+});
+c.addEventListener('pointermove', e => { if (current) current.pts.push(pos(e)); });
+const end = () => { if (current) current.end = performance.now(); current = null; };
+c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+
+// ---- Barra flotante ----
+$('pen').onclick = () => { penOn = !penOn; $('pen').classList.toggle('active', penOn); c.classList.toggle('pen', penOn); };
+$('color').style.color = COLORS[colorIdx];
+$('color').onclick = () => { colorIdx = (colorIdx + 1) % COLORS.length; $('color').style.color = COLORS[colorIdx]; };
+$('width').onclick = () => { widthIdx = (widthIdx + 1) % WIDTHS.length; $('width').style.fontSize = (14 + widthIdx * 5) + 'px'; };
+$('ink').onclick = () => { holdIdx = (holdIdx + 1) % HOLDS.length; $('ink').textContent = HOLDS[holdIdx] ? HOLDS[holdIdx] + 's' : '∞'; };
+$('undo').onclick = () => strokes.pop();
+$('clear').onclick = () => { strokes = []; };
+$('pause').onclick = () => {
+  if (!recorder || recorder.state === 'inactive') return;
+  if (paused) { recorder.resume(); paused = false; $('pause').textContent = '⏸'; setRec('on'); }
+  else { recorder.pause(); paused = true; $('pause').textContent = '▶'; setRec('paused'); }
+};
+
+// ---- Grabación ----
+function setRec(state) {
+  const d = $('recdot');
+  d.className = 'rec' + (state ? ' ' + state : '');
+  d.textContent = state === 'on' ? '● REC' : state === 'paused' ? 'PAUSA' : 'LISTO';
+}
+$('rec').onclick = async () => {
+  if (recorder && recorder.state !== 'inactive') { recorder.stop(); return; }
+  if (!c.captureStream || typeof MediaRecorder === 'undefined') { msg('Este navegador no permite grabar. Prueba con Chrome o Edge.'); return; }
+  const stream = c.captureStream(30);
+  micStream = null;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    micStream.getAudioTracks().forEach(t => stream.addTrack(t));
+    msg('');
+  } catch (err) {
+    msg('No hay permiso de micrófono aquí: se grabará solo la imagen. Abre la página en Chrome para grabar tu voz.');
+  }
+  const types = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm','video/mp4'];
+  const mime = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
+  try {
+    recorder = new MediaRecorder(stream, mime ? { mimeType:mime, videoBitsPerSecond:4e6 } : undefined);
+  } catch (err) { msg('No se pudo iniciar la grabación: ' + err.message); return; }
+  chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  recorder.onstop = () => {
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    const type = recorder.mimeType || 'video/webm';
+    const blob = new Blob(chunks, { type });
+    const url = URL.createObjectURL(blob);
+    $('preview').src = url;
+    $('download').href = url;
+    $('download').download = 'GrabaYDibuja.' + (type.includes('mp4') ? 'mp4' : 'webm');
+    $('result').style.display = 'block';
+    $('rec').textContent = '● Grabar'; $('rec').classList.remove('on');
+    paused = false; $('pause').textContent = '⏸';
+    setRec('');
+  };
+  elapsed = 0; lastTick = performance.now(); paused = false;
+  recorder.start(1000);
+  setRec('on');
+  $('rec').textContent = '■ Detener'; $('rec').classList.add('on');
+  $('result').style.display = 'none';
+};
+</script>
+</body>
+</html>
