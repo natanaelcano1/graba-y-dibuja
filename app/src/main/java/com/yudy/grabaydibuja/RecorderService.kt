@@ -9,11 +9,14 @@ import android.app.Service
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -21,6 +24,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -33,7 +37,11 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import android.view.Surface
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,6 +62,20 @@ class RecorderService : Service() {
     private var pfd: ParcelFileDescriptor? = null
     private var outputUri: Uri? = null
     private var outputFile: File? = null
+
+    // Composición: pantalla (ImageReader) + dibujos -> superficie del codificador
+    private var imageReader: ImageReader? = null
+    private var renderThread: HandlerThread? = null
+    private var renderHandler: Handler? = null
+    private var encoderSurface: Surface? = null
+    private val frameLock = Any()
+    private var frameBitmap: Bitmap? = null
+    private var copyBuffer: ByteBuffer? = null
+    private var videoW = 0
+    private var videoH = 0
+    private var scaleX = 1f
+    private var scaleY = 1f
+    @Volatile private var rendering = false
 
     private var drawingView: DrawingView? = null
     private var drawingParams: WindowManager.LayoutParams? = null
@@ -253,12 +275,29 @@ class RecorderService : Service() {
         rec.setVideoEncodingBitRate(6_000_000)
         rec.prepare()
 
+        videoW = w; videoH = h
+        val (screenW, screenH) = screenSize()
+        scaleX = w.toFloat() / screenW
+        scaleY = h.toFloat() / screenH
+        encoderSurface = rec.surface
+
+        val thread = HandlerThread("GrabaYDibujaRender").also { it.start() }
+        renderThread = thread
+        val rh = Handler(thread.looper)
+        renderHandler = rh
+
+        val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        imageReader = reader
+        reader.setOnImageAvailableListener({ r -> copyFrame(r) }, rh)
+
         virtualDisplay = mp.createVirtualDisplay(
             "GrabaYDibuja", w, h, resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            rec.surface, null, null
+            reader.surface, null, null
         )
         rec.start()
+        rendering = true
+        rh.post(renderTick)
 
         isRunning = true
         elapsedMs = 0
@@ -267,10 +306,98 @@ class RecorderService : Service() {
         handler.post(tick)
     }
 
+    /** Copia el último cuadro de la pantalla a un Bitmap. */
+    private fun copyFrame(r: ImageReader) {
+        val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return
+        try {
+            val plane = img.planes[0]
+            val bw = plane.rowStride / plane.pixelStride
+            val h = videoH
+            val needed = bw * h * 4
+            val src = plane.buffer
+            synchronized(frameLock) {
+                var bmp = frameBitmap
+                if (bmp == null || bmp.width != bw || bmp.height != h) {
+                    bmp = Bitmap.createBitmap(bw, h, Bitmap.Config.ARGB_8888)
+                    frameBitmap = bmp
+                }
+                if (src.remaining() >= needed) {
+                    bmp!!.copyPixelsFromBuffer(src)
+                } else {
+                    var tmp = copyBuffer
+                    if (tmp == null || tmp.capacity() != needed) {
+                        tmp = ByteBuffer.allocateDirect(needed)
+                        copyBuffer = tmp
+                    }
+                    tmp!!.clear()
+                    tmp.put(src)
+                    tmp.rewind()
+                    bmp!!.copyPixelsFromBuffer(tmp)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            img.close()
+        }
+    }
+
+    /** Dibuja ~25 cuadros por segundo: pantalla + trazos del lápiz. */
+    private val renderTick = object : Runnable {
+        private val dst = Rect()
+        private val srcRect = Rect()
+        override fun run() {
+            if (!rendering) return
+            val surface = encoderSurface ?: return
+            try {
+                val c = surface.lockHardwareCanvas()
+                try {
+                    c.drawColor(Color.BLACK)
+                    synchronized(frameLock) {
+                        frameBitmap?.let {
+                            srcRect.set(0, 0, videoW, videoH)
+                            dst.set(0, 0, videoW, videoH)
+                            c.drawBitmap(it, srcRect, dst, null)
+                        }
+                    }
+                    drawingView?.drawIntoVideo(c, scaleX, scaleY)
+                } finally {
+                    surface.unlockCanvasAndPost(c)
+                }
+            } catch (_: Exception) {
+            }
+            renderHandler?.postDelayed(this, 40)
+        }
+    }
+
+    /** Detiene el hilo de dibujo y espera a que termine el cuadro en curso. */
+    private fun stopRendering() {
+        rendering = false
+        val rh = renderHandler ?: return
+        rh.removeCallbacksAndMessages(null)
+        val latch = CountDownLatch(1)
+        rh.post { latch.countDown() }
+        try { latch.await(1, TimeUnit.SECONDS) } catch (_: Exception) {}
+    }
+
+    private fun releaseRendering() {
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
+        renderThread?.quitSafely()
+        renderThread = null
+        renderHandler = null
+        encoderSurface = null
+        synchronized(frameLock) {
+            frameBitmap?.recycle()
+            frameBitmap = null
+        }
+        copyBuffer = null
+    }
+
     private fun stopRecording() {
         if (stopping) return
         stopping = true
         handler.removeCallbacks(tick)
+        stopRendering()
         removeOverlay()
 
         var saved = false
@@ -283,6 +410,7 @@ class RecorderService : Service() {
         try { recorder?.reset(); recorder?.release() } catch (_: Exception) {}
         recorder = null
         virtualDisplay?.release(); virtualDisplay = null
+        releaseRendering()
         projection?.let {
             try { it.unregisterCallback(projectionCallback) } catch (_: Exception) {}
             try { it.stop() } catch (_: Exception) {}
@@ -319,9 +447,11 @@ class RecorderService : Service() {
 
     private fun fail(msg: String) {
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        stopRendering()
         try { recorder?.release() } catch (_: Exception) {}
         recorder = null
         virtualDisplay?.release(); virtualDisplay = null
+        releaseRendering()
         try { projection?.stop() } catch (_: Exception) {}
         projection = null
         try { pfd?.close() } catch (_: Exception) {}
